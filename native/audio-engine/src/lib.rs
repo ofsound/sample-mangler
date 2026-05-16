@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
@@ -12,11 +15,21 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use rtrb::{Consumer, Producer, RingBuffer};
 use rustfft::{num_complex::Complex, FftPlanner};
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::default::{get_codecs, get_probe};
 
 const FFT_SIZE: usize = 4096;
 const SAMPLE_QUEUE_CAPACITY: usize = 48_000;
 const CHROMA_BINS: usize = 12;
 const LOG_SPECTRUM_BINS: usize = 36;
+const DEFAULT_COMPOSITE_SAMPLE_RATE: u32 = 48_000;
+const COMPOSITE_CHANNELS: u16 = 2;
 const GUITAR_TUNING: [(u32, i32); 6] = [
     (6, 40), // E2
     (5, 45), // A2
@@ -66,6 +79,63 @@ pub struct AudioParamsUpdate {
 pub struct RawAudioRecording {
     pub sample_rate: u32,
     pub samples: Vec<f64>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CompositeSourceInput {
+    pub id: String,
+    pub file_path: String,
+    pub gain: f64,
+    pub muted: bool,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CompositeRecipeInput {
+    pub index: u32,
+    pub name: String,
+    pub technique_id: String,
+    pub source_indices: Vec<u32>,
+    pub seed: u32,
+    pub normalization: String,
+    pub output_path: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CompositeRenderRequest {
+    pub sources: Vec<CompositeSourceInput>,
+    pub recipes: Vec<CompositeRecipeInput>,
+    pub sample_rate: u32,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CompositeRenderOutput {
+    pub index: u32,
+    pub output_path: String,
+    pub duration_ms: f64,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub technique_id: String,
+    pub seed: u32,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct CompositeRenderFailure {
+    pub index: u32,
+    pub recipe_name: String,
+    pub message: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct NativeCompositeBatchResult {
+    pub outputs: Vec<CompositeRenderOutput>,
+    pub failures: Vec<CompositeRenderFailure>,
+    pub elapsed_ms: f64,
 }
 
 #[napi(object)]
@@ -654,6 +724,14 @@ impl AudioEngine {
             sample_rate: 48_000,
             samples: Vec::new(),
         })
+    }
+
+    #[napi(js_name = "renderCompositeBatch")]
+    pub fn render_composite_batch(
+        &self,
+        request: CompositeRenderRequest,
+    ) -> Result<NativeCompositeBatchResult> {
+        render_composite_batch_internal(request).map_err(|error| Error::from_reason(error))
     }
 }
 
@@ -1721,6 +1799,421 @@ fn note_name(freq: f32) -> String {
     format!("{name}{octave}")
 }
 
+#[derive(Clone, Debug)]
+struct DecodedAudio {
+    samples: Vec<f32>,
+    gain: f32,
+    muted: bool,
+}
+
+fn render_composite_batch_internal(
+    request: CompositeRenderRequest,
+) -> std::result::Result<NativeCompositeBatchResult, String> {
+    let started_at = Instant::now();
+    let sample_rate = if request.sample_rate == 0 {
+        DEFAULT_COMPOSITE_SAMPLE_RATE
+    } else {
+        request.sample_rate
+    };
+    let mut decoded_sources = Vec::with_capacity(request.sources.len());
+    for source in request.sources {
+        let samples = decode_audio_mono(&source.file_path, sample_rate)
+            .map_err(|error| format!("Unable to decode {}: {}", source.file_path, error))?;
+        decoded_sources.push(DecodedAudio {
+            samples,
+            gain: source.gain as f32,
+            muted: source.muted,
+        });
+    }
+
+    let mut outputs = Vec::new();
+    let mut failures = Vec::new();
+    for recipe in request.recipes {
+        match render_recipe(&decoded_sources, &recipe, sample_rate) {
+            Ok(samples) => {
+                if let Some(parent) = Path::new(&recipe.output_path).parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| format!("Unable to create output directory: {error}"))?;
+                }
+                if let Err(error) = write_stereo_wav(&recipe.output_path, &samples, sample_rate) {
+                    failures.push(CompositeRenderFailure {
+                        index: recipe.index,
+                        recipe_name: recipe.name,
+                        message: error,
+                    });
+                    continue;
+                }
+                outputs.push(CompositeRenderOutput {
+                    index: recipe.index,
+                    output_path: recipe.output_path,
+                    duration_ms: samples.len() as f64 / sample_rate as f64 * 1000.0,
+                    sample_rate,
+                    channels: COMPOSITE_CHANNELS as u32,
+                    technique_id: recipe.technique_id,
+                    seed: recipe.seed,
+                });
+            }
+            Err(message) => failures.push(CompositeRenderFailure {
+                index: recipe.index,
+                recipe_name: recipe.name,
+                message,
+            }),
+        }
+    }
+
+    Ok(NativeCompositeBatchResult {
+        outputs,
+        failures,
+        elapsed_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn render_recipe(
+    sources: &[DecodedAudio],
+    recipe: &CompositeRecipeInput,
+    sample_rate: u32,
+) -> std::result::Result<Vec<f32>, String> {
+    if sources.is_empty() {
+        return Err("Render needs at least one source.".to_string());
+    }
+    let ordered = ordered_sources(sources, &recipe.source_indices);
+    let mut output = match recipe.technique_id.as_str() {
+        "layer_mix" => render_layer_mix(&ordered, sample_rate, recipe.seed),
+        "sequence_splice" => render_sequence_splice(&ordered, sample_rate),
+        "convolution" => render_convolution(&ordered),
+        "band_split" => render_band_split(&ordered),
+        "envelope_transfer" => render_envelope_transfer(&ordered, sample_rate),
+        "granular_weave" => render_granular_weave(&ordered, sample_rate, recipe.seed),
+        other => return Err(format!("Unknown composite technique: {other}")),
+    };
+    trim_silence_tail(&mut output, sample_rate);
+    if output.is_empty() {
+        output.push(0.0);
+    }
+    if recipe.normalization != "none" {
+        normalize_peak(&mut output);
+    }
+    Ok(output)
+}
+
+fn ordered_sources<'a>(sources: &'a [DecodedAudio], source_indices: &[u32]) -> Vec<&'a DecodedAudio> {
+    let mut ordered = Vec::new();
+    for index in source_indices {
+        if let Some(source) = sources.get(*index as usize) {
+            if !source.muted {
+                ordered.push(source);
+            }
+        }
+    }
+    if ordered.is_empty() {
+        for source in sources {
+            if !source.muted {
+                ordered.push(source);
+            }
+        }
+    }
+    if ordered.is_empty() {
+        sources.iter().collect()
+    } else {
+        ordered
+    }
+}
+
+fn render_layer_mix(sources: &[&DecodedAudio], sample_rate: u32, seed: u32) -> Vec<f32> {
+    let offset_limit = (sample_rate as usize / 10).max(1);
+    let max_len = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| seeded_offset(seed, index, offset_limit) + source.samples.len())
+        .max()
+        .unwrap_or(1);
+    let mut output = vec![0.0; max_len];
+    for (source_index, source) in sources.iter().enumerate() {
+        let offset = seeded_offset(seed, source_index, offset_limit);
+        for (index, sample) in source.samples.iter().enumerate() {
+            output[offset + index] += sample * source.gain;
+        }
+    }
+    output
+}
+
+fn render_sequence_splice(sources: &[&DecodedAudio], sample_rate: u32) -> Vec<f32> {
+    let crossfade = (sample_rate as usize / 50).max(64);
+    let total_len = sources.iter().map(|source| source.samples.len()).sum::<usize>();
+    let mut output = Vec::with_capacity(total_len);
+    for source in sources {
+        if output.is_empty() {
+            output.extend(source.samples.iter().map(|sample| sample * source.gain));
+            continue;
+        }
+        let fade_len = crossfade.min(output.len()).min(source.samples.len());
+        let start = output.len() - fade_len;
+        for index in 0..fade_len {
+            let fade_in = index as f32 / fade_len as f32;
+            let fade_out = 1.0 - fade_in;
+            output[start + index] =
+                output[start + index] * fade_out + source.samples[index] * source.gain * fade_in;
+        }
+        output.extend(source.samples[fade_len..].iter().map(|sample| sample * source.gain));
+    }
+    output
+}
+
+fn render_convolution(sources: &[&DecodedAudio]) -> Vec<f32> {
+    let signal = sources[0];
+    let impulse = sources.get(1).copied().unwrap_or(signal);
+    let impulse_len = impulse.samples.len().min(768);
+    let mut output = vec![0.0; signal.samples.len().max(1)];
+    let impulse_norm = impulse.samples[..impulse_len]
+        .iter()
+        .map(|sample| sample.abs())
+        .sum::<f32>()
+        .max(1.0);
+    for (signal_index, signal_sample) in signal.samples.iter().enumerate() {
+        let scaled_signal = signal_sample * signal.gain;
+        let remaining = output.len() - signal_index;
+        let taps = impulse_len.min(remaining);
+        for impulse_index in 0..taps {
+            output[signal_index + impulse_index] +=
+                scaled_signal * impulse.samples[impulse_index] * impulse.gain / impulse_norm;
+        }
+    }
+    output
+}
+
+fn render_band_split(sources: &[&DecodedAudio]) -> Vec<f32> {
+    let low_source = sources[0];
+    let mid_source = sources.get(1).copied().unwrap_or(low_source);
+    let high_source = sources.get(2).copied().unwrap_or(low_source);
+    let len = sources.iter().map(|source| source.samples.len()).max().unwrap_or(1);
+    let low = low_pass(&low_source.samples, 0.045);
+    let mid_low = low_pass(&mid_source.samples, 0.16);
+    let mid_floor = low_pass(&mid_source.samples, 0.035);
+    let high_floor = low_pass(&high_source.samples, 0.18);
+    let mut output = vec![0.0; len];
+    for index in 0..len {
+        let low_part = sample_at(&low, index) * low_source.gain;
+        let mid_part = (sample_at(&mid_low, index) - sample_at(&mid_floor, index)) * mid_source.gain;
+        let high_part =
+            (sample_at(&high_source.samples, index) - sample_at(&high_floor, index)) * high_source.gain;
+        output[index] = low_part + mid_part + high_part;
+    }
+    output
+}
+
+fn render_envelope_transfer(sources: &[&DecodedAudio], sample_rate: u32) -> Vec<f32> {
+    let carrier = sources[0];
+    let modulator = sources.get(1).copied().unwrap_or(carrier);
+    let envelope = amplitude_envelope(&modulator.samples, sample_rate);
+    let len = carrier.samples.len().max(envelope.len()).max(1);
+    let mut output = vec![0.0; len];
+    for index in 0..len {
+        output[index] = sample_at(&carrier.samples, index) * carrier.gain * sample_at(&envelope, index);
+    }
+    output
+}
+
+fn render_granular_weave(sources: &[&DecodedAudio], sample_rate: u32, seed: u32) -> Vec<f32> {
+    let max_len = sources.iter().map(|source| source.samples.len()).max().unwrap_or(1);
+    let min_grain = (sample_rate as usize / 40).max(256);
+    let max_grain = (sample_rate as usize / 8).max(min_grain + 1);
+    let mut output = vec![0.0; max_len];
+    let mut cursor = 0;
+    let mut rng = seed.max(1);
+    while cursor < max_len {
+        rng = lcg(rng);
+        let source = sources[(rng as usize) % sources.len()];
+        rng = lcg(rng);
+        let grain_len = min_grain + (rng as usize % (max_grain - min_grain));
+        rng = lcg(rng);
+        let source_start = if source.samples.len() > grain_len {
+            rng as usize % (source.samples.len() - grain_len)
+        } else {
+            0
+        };
+        let write_len = grain_len.min(max_len - cursor).min(source.samples.len().saturating_sub(source_start));
+        for index in 0..write_len {
+            let phase = index as f32 / write_len.max(1) as f32;
+            let window = (PI * phase).sin();
+            output[cursor + index] += source.samples[source_start + index] * source.gain * window;
+        }
+        cursor += (grain_len / 2).max(1);
+    }
+    output
+}
+
+fn decode_audio_mono(file_path: &str, target_sample_rate: u32) -> std::result::Result<Vec<f32>, String> {
+    let file = File::open(file_path).map_err(|error| error.to_string())?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = Path::new(file_path).extension().and_then(|value| value.to_str()) {
+        hint.with_extension(extension);
+    }
+    let probed = get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|error| error.to_string())?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| "No supported audio track found.".to_string())?;
+    let track_id = track.id;
+    let source_sample_rate = track.codec_params.sample_rate.unwrap_or(target_sample_rate);
+    let mut decoder = get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|error| error.to_string())?;
+    let mut mono = Vec::<f32>::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(error) => return Err(error.to_string()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        append_decoded_mono(decoded, &mut mono);
+    }
+    if mono.is_empty() {
+        return Err("Decoded audio had no samples.".to_string());
+    }
+    if source_sample_rate != target_sample_rate {
+        Ok(resample_linear(&mono, source_sample_rate, target_sample_rate))
+    } else {
+        Ok(mono)
+    }
+}
+
+fn append_decoded_mono(decoded: AudioBufferRef<'_>, mono: &mut Vec<f32>) {
+    let spec = *decoded.spec();
+    let channels = spec.channels.count().max(1);
+    let mut sample_buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+    sample_buffer.copy_interleaved_ref(decoded);
+    for frame in sample_buffer.samples().chunks(channels) {
+        let sum = frame.iter().copied().sum::<f32>();
+        mono.push(sum / channels as f32);
+    }
+}
+
+fn resample_linear(samples: &[f32], source_rate: u32, target_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || source_rate == target_rate {
+        return samples.to_vec();
+    }
+    let ratio = source_rate as f64 / target_rate as f64;
+    let out_len = ((samples.len() as f64) / ratio).max(1.0).round() as usize;
+    let mut output = Vec::with_capacity(out_len);
+    for index in 0..out_len {
+        let position = index as f64 * ratio;
+        let left = position.floor() as usize;
+        let right = (left + 1).min(samples.len() - 1);
+        let frac = (position - left as f64) as f32;
+        output.push(samples[left] * (1.0 - frac) + samples[right] * frac);
+    }
+    output
+}
+
+fn write_stereo_wav(file_path: &str, mono_samples: &[f32], sample_rate: u32) -> std::result::Result<(), String> {
+    let file = File::create(file_path).map_err(|error| error.to_string())?;
+    let mut writer = BufWriter::new(file);
+    let data_bytes = mono_samples.len() as u32 * COMPOSITE_CHANNELS as u32 * 2;
+    writer.write_all(b"RIFF").map_err(|error| error.to_string())?;
+    writer
+        .write_all(&(36 + data_bytes).to_le_bytes())
+        .map_err(|error| error.to_string())?;
+    writer.write_all(b"WAVEfmt ").map_err(|error| error.to_string())?;
+    writer.write_all(&16_u32.to_le_bytes()).map_err(|error| error.to_string())?;
+    writer.write_all(&1_u16.to_le_bytes()).map_err(|error| error.to_string())?;
+    writer
+        .write_all(&COMPOSITE_CHANNELS.to_le_bytes())
+        .map_err(|error| error.to_string())?;
+    writer.write_all(&sample_rate.to_le_bytes()).map_err(|error| error.to_string())?;
+    let byte_rate = sample_rate * COMPOSITE_CHANNELS as u32 * 2;
+    writer.write_all(&byte_rate.to_le_bytes()).map_err(|error| error.to_string())?;
+    let block_align = COMPOSITE_CHANNELS * 2;
+    writer.write_all(&block_align.to_le_bytes()).map_err(|error| error.to_string())?;
+    writer.write_all(&16_u16.to_le_bytes()).map_err(|error| error.to_string())?;
+    writer.write_all(b"data").map_err(|error| error.to_string())?;
+    writer.write_all(&data_bytes.to_le_bytes()).map_err(|error| error.to_string())?;
+    for sample in mono_samples {
+        let value = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        writer.write_all(&value.to_le_bytes()).map_err(|error| error.to_string())?;
+        writer.write_all(&value.to_le_bytes()).map_err(|error| error.to_string())?;
+    }
+    writer.flush().map_err(|error| error.to_string())
+}
+
+fn normalize_peak(samples: &mut [f32]) {
+    let peak = samples.iter().fold(0.0_f32, |acc, sample| acc.max(sample.abs()));
+    if peak > 0.000_001 {
+        let gain = 0.92 / peak;
+        for sample in samples {
+            *sample *= gain;
+        }
+    }
+}
+
+fn trim_silence_tail(samples: &mut Vec<f32>, sample_rate: u32) {
+    let floor = 0.000_01;
+    let keep_padding = (sample_rate as usize / 20).max(1);
+    if let Some(last) = samples.iter().rposition(|sample| sample.abs() > floor) {
+        samples.truncate((last + keep_padding).min(samples.len()));
+    }
+}
+
+fn seeded_offset(seed: u32, index: usize, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let mut value = seed ^ ((index as u32 + 1) * 747_796_405);
+    value = lcg(value);
+    value as usize % limit
+}
+
+fn lcg(value: u32) -> u32 {
+    value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+}
+
+fn sample_at(samples: &[f32], index: usize) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples[index.min(samples.len() - 1)]
+}
+
+fn low_pass(samples: &[f32], alpha: f32) -> Vec<f32> {
+    let mut output = Vec::with_capacity(samples.len());
+    let mut state = 0.0;
+    for sample in samples {
+        state += alpha * (*sample - state);
+        output.push(state);
+    }
+    output
+}
+
+fn amplitude_envelope(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    let attack = (1.0 / (sample_rate as f32 * 0.004)).clamp(0.001, 1.0);
+    let release = (1.0 / (sample_rate as f32 * 0.08)).clamp(0.0001, 1.0);
+    let mut envelope = Vec::with_capacity(samples.len());
+    let mut state = 0.0;
+    for sample in samples {
+        let target = sample.abs();
+        let coeff = if target > state { attack } else { release };
+        state += coeff * (target - state);
+        envelope.push((state * 2.4).clamp(0.0, 1.0));
+    }
+    envelope
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2036,5 +2529,64 @@ mod tests {
         let d_add9 = detect_chord(&chroma, harmonic_density(&chroma));
         assert_eq!(d_add9.root.as_deref(), Some("D"));
         assert_eq!(d_add9.quality.as_deref(), Some("add9"));
+    }
+
+    fn test_source(id: &str, freq: f32) -> DecodedAudio {
+        let _ = id;
+        DecodedAudio {
+            samples: sine(freq, 48_000.0, 4_800, 0.4),
+            gain: 1.0,
+            muted: false,
+        }
+    }
+
+    fn test_recipe(technique_id: &str, seed: u32) -> CompositeRecipeInput {
+        CompositeRecipeInput {
+            index: 0,
+            name: technique_id.to_string(),
+            technique_id: technique_id.to_string(),
+            source_indices: vec![0, 1, 2],
+            seed,
+            normalization: "peak".to_string(),
+            output_path: "/tmp/unused.wav".to_string(),
+        }
+    }
+
+    #[test]
+    fn composite_techniques_render_non_empty_audio() {
+        let sources = vec![test_source("a", 110.0), test_source("b", 330.0), test_source("c", 1320.0)];
+        for technique in [
+            "layer_mix",
+            "sequence_splice",
+            "convolution",
+            "band_split",
+            "envelope_transfer",
+            "granular_weave",
+        ] {
+            let rendered = render_recipe(&sources, &test_recipe(technique, 42), 48_000).unwrap();
+            assert!(!rendered.is_empty(), "{technique} returned no audio");
+            assert!(
+                rendered.iter().any(|sample| sample.abs() > 0.001),
+                "{technique} returned silence"
+            );
+            assert!(
+                rendered.iter().all(|sample| sample.is_finite() && sample.abs() <= 0.921),
+                "{technique} returned invalid normalized samples"
+            );
+        }
+    }
+
+    #[test]
+    fn granular_and_layer_renders_are_deterministic_for_seed() {
+        let sources = vec![test_source("a", 110.0), test_source("b", 440.0), test_source("c", 880.0)];
+        let first = render_recipe(&sources, &test_recipe("granular_weave", 99), 48_000).unwrap();
+        let second = render_recipe(&sources, &test_recipe("granular_weave", 99), 48_000).unwrap();
+        let different = render_recipe(&sources, &test_recipe("granular_weave", 100), 48_000).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first, different);
+
+        let layer_a = render_recipe(&sources, &test_recipe("layer_mix", 7), 48_000).unwrap();
+        let layer_b = render_recipe(&sources, &test_recipe("layer_mix", 7), 48_000).unwrap();
+        assert_eq!(layer_a, layer_b);
     }
 }

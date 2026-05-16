@@ -8,6 +8,9 @@ import type {
   AudioParamsUpdate,
   AudioStartConfig,
   AudioStatus,
+  BatchRenderRequest,
+  BatchRenderResult,
+  ImportGroupSource,
   MediaExportRequest,
   MediaExportResult,
   PngExportRequest,
@@ -18,9 +21,11 @@ import { DEFAULT_FEATURES, DEFAULT_START_CONFIG } from '../shared/audio';
 import { PlaybackFeatureEngine } from './playbackFeatureEngine';
 import type { PlaybackTransportState } from './playbackFeatureEngine';
 
-type AudioClient = Window['guitarArt']['audio'];
-type LibraryClient = Window['guitarArt']['library'];
-type ArtClient = Window['guitarArt']['art'];
+type AudioClient = Window['sampleMangler']['audio'];
+type LibraryClient = Window['sampleMangler']['library'];
+type ImportGroupClient = Window['sampleMangler']['importGroup'];
+type CompositeClient = Window['sampleMangler']['composite'];
+type ArtClient = Window['sampleMangler']['art'];
 
 export type PlaybackClient = {
   load: (item: AudioLibraryItem | null, params?: Pick<AudioStartConfig, 'inputGain' | 'gateThreshold'>) => Promise<void>;
@@ -38,10 +43,10 @@ let wrappedAudioClient: AudioClient | null = null;
 let currentMode: AudioMode = DEFAULT_START_CONFIG.mode;
 
 export function getAudioClient(): AudioClient {
-  if (!window.guitarArt?.audio) {
+  if (!window.sampleMangler?.audio) {
     return fallbackAudioClient;
   }
-  wrappedAudioClient = wrappedAudioClient ?? createAudioClient(window.guitarArt.audio, getLibraryClient());
+  wrappedAudioClient = wrappedAudioClient ?? createAudioClient(window.sampleMangler.audio, getLibraryClient());
   return wrappedAudioClient;
 }
 
@@ -67,11 +72,19 @@ export function getPlaybackClient(): PlaybackClient {
 }
 
 export function getLibraryClient(): LibraryClient {
-  return window.guitarArt?.library ?? fallbackLibraryClient;
+  return window.sampleMangler?.library ?? fallbackLibraryClient;
+}
+
+export function getImportGroupClient(): ImportGroupClient {
+  return window.sampleMangler?.importGroup ?? fallbackImportGroupClient;
+}
+
+export function getCompositeClient(): CompositeClient {
+  return window.sampleMangler?.composite ?? fallbackCompositeClient;
 }
 
 export function getArtClient(): ArtClient {
-  return window.guitarArt?.art ?? fallbackArtClient;
+  return window.sampleMangler?.art ?? fallbackArtClient;
 }
 
 const fallbackAudioClient: AudioClient = {
@@ -123,6 +136,9 @@ const fallbackAudioClient: AudioClient = {
 const fallbackLibraryClient: LibraryClient = {
   list: async (): Promise<AudioLibraryItem[]> => [],
   import: async (): Promise<AudioLibraryItem[]> => [],
+  importFiles: async (): Promise<AudioLibraryItem[]> => [],
+  importDroppedFiles: async (): Promise<AudioLibraryItem[]> => [],
+  addExistingToImportGroup: async (): Promise<ImportGroupSource[]> => [],
   delete: async (): Promise<void> => undefined,
   startRecording: async (): Promise<void> => {
     throw new Error('Native audio library recording is unavailable.');
@@ -135,6 +151,7 @@ const fallbackLibraryClient: LibraryClient = {
   stopRecording: async (): Promise<AudioLibraryRecordResult> => ({
     item: {
       id: 'fallback',
+      kind: 'source',
       name: 'Browser recording',
       fileName: 'browser-recording.wav',
       extension: 'wav',
@@ -148,6 +165,18 @@ const fallbackLibraryClient: LibraryClient = {
       samples: []
     }
   })
+};
+
+const fallbackImportGroupClient: ImportGroupClient = {
+  get: async (): Promise<ImportGroupSource[]> => [],
+  setSources: async (sources: ImportGroupSource[]): Promise<ImportGroupSource[]> => sources,
+  clear: async (): Promise<ImportGroupSource[]> => []
+};
+
+const fallbackCompositeClient: CompositeClient = {
+  renderOne: async (request: BatchRenderRequest): Promise<BatchRenderResult> => makeFallbackBatchResult(request, 1),
+  renderBatch: async (request: BatchRenderRequest): Promise<BatchRenderResult> => makeFallbackBatchResult(request, request.outputCount),
+  cancelBatch: async (): Promise<void> => undefined
 };
 
 const fallbackArtClient: ArtClient = {
@@ -178,6 +207,29 @@ function makeFallbackStatus(message: string): AudioStatus {
     mode: currentMode,
     nativeAvailable: false,
     message
+  };
+}
+
+function makeFallbackBatchResult(request: BatchRenderRequest, outputCount: number): BatchRenderResult {
+  return {
+    batchRun: {
+      id: 'fallback-batch',
+      sourceIds: [],
+      selectedTechniqueIds: request.techniqueIds,
+      outputCount,
+      seed: request.seed,
+      status: 'failed',
+      createdAt: Date.now()
+    },
+    generatedItems: [],
+    failures: [
+      {
+        index: 0,
+        recipeName: 'Browser fallback',
+        message: 'Composite rendering requires the Electron preload bridge.'
+      }
+    ],
+    elapsedMs: 0
   };
 }
 

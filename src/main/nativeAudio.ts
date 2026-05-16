@@ -13,6 +13,46 @@ type NativeAudioEngine = {
   startAnalysisRecording?: (config: AudioStartConfig) => void;
   getAnalysisRecordingWaveform?: () => AnalysisRecordingWaveform;
   stopAnalysisRecording?: () => RawAudioRecording;
+  renderCompositeBatch?: (request: NativeCompositeRenderRequest) => NativeCompositeBatchResult;
+};
+
+export type NativeCompositeSourceInput = {
+  id: string;
+  filePath: string;
+  gain: number;
+  muted: boolean;
+};
+
+export type NativeCompositeRecipeInput = {
+  index: number;
+  name: string;
+  techniqueId: string;
+  sourceIndices: number[];
+  seed: number;
+  normalization: string;
+  outputPath: string;
+};
+
+export type NativeCompositeRenderRequest = {
+  sources: NativeCompositeSourceInput[];
+  recipes: NativeCompositeRecipeInput[];
+  sampleRate: number;
+};
+
+export type NativeCompositeRenderOutput = {
+  index: number;
+  outputPath: string;
+  durationMs: number;
+  sampleRate: number;
+  channels: number;
+  techniqueId: string;
+  seed: number;
+};
+
+export type NativeCompositeBatchResult = {
+  outputs: NativeCompositeRenderOutput[];
+  failures: { index: number; recipeName: string; message: string }[];
+  elapsedMs: number;
 };
 
 const VALID_TECHNIQUES = new Set<GuitarTechnique>([
@@ -188,6 +228,13 @@ export class AudioEngineHost {
   stopLibraryRecording(): RawAudioRecording {
     this.libraryRecording = false;
     return this.stopAnalysisRecording();
+  }
+
+  renderCompositeBatch(request: NativeCompositeRenderRequest): NativeCompositeBatchResult {
+    if (!this.native?.renderCompositeBatch) {
+      throw new Error('Native composite rendering is unavailable.');
+    }
+    return this.native.renderCompositeBatch(request);
   }
 }
 

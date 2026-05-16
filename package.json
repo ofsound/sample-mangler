@@ -1,5 +1,5 @@
 {
-  "name": "guitar-art",
+  "name": "sample-mangler",
   "version": "0.1.0",
   "description": "Native guitar-driven art synthesizer MVP.",
   "main": ".vite/build/main.js",

@@ -11,6 +11,7 @@ export declare class AudioEngine {
   startAnalysisRecording(config: AudioStartConfig): void
   getAnalysisRecordingWaveform(): AnalysisRecordingWaveform
   stopAnalysisRecording(): RawAudioRecording
+  renderCompositeBatch(request: CompositeRenderRequest): NativeCompositeBatchResult
 }
 
 export interface AnalysisRecordingWaveform {
@@ -90,6 +91,45 @@ export interface AudioStartConfig {
   gateThreshold: number
 }
 
+export interface CompositeRecipeInput {
+  index: number
+  name: string
+  techniqueId: string
+  sourceIndices: Array<number>
+  seed: number
+  normalization: string
+  outputPath: string
+}
+
+export interface CompositeRenderFailure {
+  index: number
+  recipeName: string
+  message: string
+}
+
+export interface CompositeRenderOutput {
+  index: number
+  outputPath: string
+  durationMs: number
+  sampleRate: number
+  channels: number
+  techniqueId: string
+  seed: number
+}
+
+export interface CompositeRenderRequest {
+  sources: Array<CompositeSourceInput>
+  recipes: Array<CompositeRecipeInput>
+  sampleRate: number
+}
+
+export interface CompositeSourceInput {
+  id: string
+  filePath: string
+  gain: number
+  muted: boolean
+}
+
 export interface GuitarEvent {
   id: number
   t: number
@@ -107,6 +147,12 @@ export interface GuitarVoicingCandidate {
   fretNumber: number
   pitchClass: number
   confidence: number
+}
+
+export interface NativeCompositeBatchResult {
+  outputs: Array<CompositeRenderOutput>
+  failures: Array<CompositeRenderFailure>
+  elapsedMs: number
 }
 
 export interface RawAudioRecording {

@@ -42,18 +42,113 @@ export type AnalysisRecordingWaveform = {
   waveform: number[];
 };
 
-export type AudioLibraryItemSource = 'import' | 'recording';
+export type AudioLibraryItemKind = 'source' | 'composite';
+
+export type AudioLibraryItemSource = 'import' | 'recording' | 'composite';
+
+export type CompositeTechniqueId =
+  | 'layer_mix'
+  | 'sequence_splice'
+  | 'convolution'
+  | 'band_split'
+  | 'envelope_transfer'
+  | 'granular_weave';
+
+export const COMPOSITE_TECHNIQUES: CompositeTechniqueId[] = [
+  'layer_mix',
+  'sequence_splice',
+  'convolution',
+  'band_split',
+  'envelope_transfer',
+  'granular_weave'
+];
+
+export const COMPOSITE_TECHNIQUE_LABELS: Record<CompositeTechniqueId, string> = {
+  layer_mix: 'Layer Mix',
+  sequence_splice: 'Sequence / Splice',
+  convolution: 'Convolution',
+  band_split: 'Band Split Recombination',
+  envelope_transfer: 'Envelope Transfer',
+  granular_weave: 'Granular Weave'
+};
+
+export type CompositeNormalizationMode = 'peak' | 'none';
+
+export type ImportGroupSource = {
+  id: string;
+  itemId: string;
+  name: string;
+  gain: number;
+  muted: boolean;
+  order: number;
+};
+
+export type CompositeSourceSlot = {
+  itemId: string;
+  gain: number;
+  muted: boolean;
+  order: number;
+};
+
+export type CompositeRecipe = {
+  id: string;
+  name: string;
+  techniqueId: CompositeTechniqueId;
+  sourceItemIds: string[];
+  sourceSlots: CompositeSourceSlot[];
+  seed: number;
+  normalization: CompositeNormalizationMode;
+  parameters: Record<string, number | string | boolean>;
+};
+
+export type BatchRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
+
+export type BatchRun = {
+  id: string;
+  sourceIds: string[];
+  selectedTechniqueIds: CompositeTechniqueId[];
+  outputCount: number;
+  seed: number;
+  status: BatchRunStatus;
+  createdAt: number;
+};
+
+export type BatchRenderFailure = {
+  index: number;
+  recipeName: string;
+  message: string;
+};
+
+export type BatchRenderRequest = {
+  outputCount: number;
+  seed: number;
+  techniqueIds: CompositeTechniqueId[];
+  normalization: CompositeNormalizationMode;
+};
+
+export type BatchRenderResult = {
+  batchRun: BatchRun;
+  generatedItems: AudioLibraryItem[];
+  failures: BatchRenderFailure[];
+  elapsedMs: number;
+};
 
 export type AudioLibraryItem = {
   id: string;
+  kind: AudioLibraryItemKind;
   name: string;
   fileName: string;
   extension: 'mp3' | 'wav' | 'aif' | 'aiff';
   fileUrl: string;
+  storedPath?: string;
   sizeBytes: number;
   createdAt: number;
   durationMs?: number;
+  sampleRate?: number;
+  channels?: number;
   source: AudioLibraryItemSource;
+  parents?: string[];
+  recipe?: CompositeRecipe;
 };
 
 export type AudioLibraryRecordResult = {

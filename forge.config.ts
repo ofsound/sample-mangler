@@ -10,11 +10,11 @@ const config: ForgeConfig = {
     asar: true,
     extraResource: ['native/audio-engine'],
     osxSign: {},
-    appBundleId: 'net.modernthings.guitar-art',
+    appBundleId: 'net.modernthings.sample-mangler',
     appCategoryType: 'public.app-category.music',
     extendInfo: {
       NSMicrophoneUsageDescription:
-        'Guitar Art captures audio from your selected USB audio interface to drive realtime visuals.'
+        'Sample Mangler captures audio from your selected USB audio interface to drive realtime visuals.'
     }
   },
   rebuildConfig: {},

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   AnalysisRecordingWaveform,
   AudioDevice,
@@ -9,6 +9,9 @@ import type {
   AudioParamsUpdate,
   AudioStartConfig,
   AudioStatus,
+  BatchRenderRequest,
+  BatchRenderResult,
+  ImportGroupSource,
   MediaExportRequest,
   MediaExportResult,
   PngExportRequest,
@@ -18,11 +21,16 @@ import type {
 import {
   ART_EXPORT_MEDIA,
   ART_EXPORT_PNG,
+  COMPOSITE_CANCEL_BATCH,
+  COMPOSITE_RENDER_BATCH,
+  COMPOSITE_RENDER_ONE,
   AUDIO_GET_ANALYSIS_RECORDING_WAVEFORM,
   AUDIO_GET_LATEST_FEATURES,
+  AUDIO_LIBRARY_ADD_EXISTING_TO_IMPORT_GROUP,
   AUDIO_LIBRARY_DELETE,
   AUDIO_LIBRARY_GET_RECORDING_WAVEFORM,
   AUDIO_LIBRARY_IMPORT,
+  AUDIO_LIBRARY_IMPORT_FILES,
   AUDIO_LIBRARY_LIST,
   AUDIO_LIBRARY_START_RECORDING,
   AUDIO_LIBRARY_STOP_RECORDING,
@@ -33,7 +41,10 @@ import {
   AUDIO_START_ANALYSIS_RECORDING,
   AUDIO_STATUS,
   AUDIO_STOP,
-  AUDIO_STOP_ANALYSIS_RECORDING
+  AUDIO_STOP_ANALYSIS_RECORDING,
+  IMPORT_GROUP_CLEAR,
+  IMPORT_GROUP_GET,
+  IMPORT_GROUP_SET_SOURCES
 } from '../shared/ipc';
 
 const api = {
@@ -58,10 +69,28 @@ const api = {
   library: {
     list: (): Promise<AudioLibraryItem[]> => ipcRenderer.invoke(AUDIO_LIBRARY_LIST),
     import: (): Promise<AudioLibraryItem[]> => ipcRenderer.invoke(AUDIO_LIBRARY_IMPORT),
+    importFiles: (filePaths: string[]): Promise<AudioLibraryItem[]> => ipcRenderer.invoke(AUDIO_LIBRARY_IMPORT_FILES, filePaths),
+    importDroppedFiles: (files: File[]): Promise<AudioLibraryItem[]> => {
+      const filePaths = Array.from(files)
+        .map((file) => webUtils.getPathForFile(file))
+        .filter((filePath) => filePath.length > 0);
+      return ipcRenderer.invoke(AUDIO_LIBRARY_IMPORT_FILES, filePaths);
+    },
+    addExistingToImportGroup: (itemIds: string[]): Promise<ImportGroupSource[]> => ipcRenderer.invoke(AUDIO_LIBRARY_ADD_EXISTING_TO_IMPORT_GROUP, itemIds),
     delete: (id: string): Promise<void> => ipcRenderer.invoke(AUDIO_LIBRARY_DELETE, id),
     startRecording: (config: AudioStartConfig): Promise<void> => ipcRenderer.invoke(AUDIO_LIBRARY_START_RECORDING, config),
     getRecordingWaveform: (): Promise<AnalysisRecordingWaveform> => ipcRenderer.invoke(AUDIO_LIBRARY_GET_RECORDING_WAVEFORM),
     stopRecording: (name: string): Promise<AudioLibraryRecordResult> => ipcRenderer.invoke(AUDIO_LIBRARY_STOP_RECORDING, name)
+  },
+  importGroup: {
+    get: (): Promise<ImportGroupSource[]> => ipcRenderer.invoke(IMPORT_GROUP_GET),
+    setSources: (sources: ImportGroupSource[]): Promise<ImportGroupSource[]> => ipcRenderer.invoke(IMPORT_GROUP_SET_SOURCES, sources),
+    clear: (): Promise<ImportGroupSource[]> => ipcRenderer.invoke(IMPORT_GROUP_CLEAR)
+  },
+  composite: {
+    renderOne: (request: BatchRenderRequest): Promise<BatchRenderResult> => ipcRenderer.invoke(COMPOSITE_RENDER_ONE, request),
+    renderBatch: (request: BatchRenderRequest): Promise<BatchRenderResult> => ipcRenderer.invoke(COMPOSITE_RENDER_BATCH, request),
+    cancelBatch: (): Promise<void> => ipcRenderer.invoke(COMPOSITE_CANCEL_BATCH)
   },
   art: {
     exportPng: (request: PngExportRequest): Promise<PngExportResult> => ipcRenderer.invoke(ART_EXPORT_PNG, request),
@@ -69,10 +98,10 @@ const api = {
   }
 };
 
-contextBridge.exposeInMainWorld('guitarArt', api);
+contextBridge.exposeInMainWorld('sampleMangler', api);
 
 declare global {
   interface Window {
-    guitarArt: typeof api;
+    sampleMangler: typeof api;
   }
 }
